@@ -30,6 +30,7 @@ class KarcherTask(Task[torch.Tensor]):
     weight_info: WeightInfo
     max_iter: int
     tol: float
+    filter_wise: bool = False
 
     def uses_accelerator(self) -> bool:
         return True
@@ -53,7 +54,7 @@ class KarcherTask(Task[torch.Tensor]):
 
         # Apply Karcher mean algorithm
         return karcher_merge_tensors(
-            model_tensors, alphas, max_iter=self.max_iter, tol=self.tol
+            model_tensors, alphas, max_iter=self.max_iter, tol=self.tol, filter_wise=self.filter_wise
         )
 
     def group_label(self) -> Optional[str]:
@@ -81,6 +82,7 @@ class KarcherMerge(MergeMethod):
 
     def parameters(self) -> List[ConfigParameterDef]:
         return [
+            ConfigParameterDef(name="filter_wise", required=False, default_value=False),
             ConfigParameterDef(name="max_iter", required=False, default_value=10),
             ConfigParameterDef(name="tol", required=False, default_value=1e-5),
         ]
@@ -96,6 +98,7 @@ class KarcherMerge(MergeMethod):
         **_kwargs,
     ) -> Task:
         # Use default values from parameters() if not provided
+        filter_wise = parameters.get("filter_wise", False)
         max_iter = parameters["max_iter"] if "max_iter" in parameters else 10
         tol = parameters["tol"] if "tol" in parameters else 1e-5
 
@@ -104,10 +107,11 @@ class KarcherMerge(MergeMethod):
             weight_info=output_weight,
             max_iter=max_iter,
             tol=tol,
+            filter_wise=filter_wise,
         )
 
 
-def karcher_merge_tensors(tensors, alphas, max_iter=10, tol=1e-5):
+def karcher_merge_tensors(tensors, alphas, max_iter=10, tol=1e-5, filter_wise=False):
     """
     Implements weight fusion based on the Riemannian (Karcher) mean concept.
 
@@ -116,12 +120,46 @@ def karcher_merge_tensors(tensors, alphas, max_iter=10, tol=1e-5):
         alphas: List of weights for each tensor
         max_iter: Maximum number of iterations for the Karcher mean algorithm
         tol: Convergence tolerance
+        filter_wise: If True, merge per-row independently
 
     Returns:
         Merged tensor using Karcher mean algorithm
     """
     if len(tensors) == 1:
         return tensors[0]
+
+    if filter_wise and tensors[0].dim() >= 2:
+        out_shape = tensors[0].shape
+        R, D = out_shape[0], tensors[0][0].numel()
+        ts = torch.stack([t.float().reshape(R, D) for t in tensors], dim=0)  # (N, R, D)
+        norms = torch.linalg.norm(ts, dim=-1)  # (N, R)
+        safe_norms = norms.clamp(min=tol).unsqueeze(-1)  # (N, R, 1)
+        unit_vecs = torch.where(norms.unsqueeze(-1) < tol, torch.zeros_like(ts), ts / safe_norms)
+
+        a_tensor = torch.tensor(alphas, dtype=ts.dtype, device=ts.device).view(-1, 1, 1)
+        u = (a_tensor * unit_vecs).sum(dim=0)  # (R, D)
+        u_norm = torch.linalg.norm(u, dim=-1, keepdim=True)
+        u = torch.where(u_norm > tol, u / u_norm, unit_vecs[0])
+
+        active = torch.ones(R, dtype=torch.bool, device=u.device)
+        for _ in range(max_iter):
+            if not active.any():
+                break
+            dot = (u.unsqueeze(0) * unit_vecs).sum(dim=-1).clamp(-1.0, 1.0)  # (N, R)
+            theta = torch.arccos(dot)
+            sin_theta = torch.sin(theta).clamp(min=tol)
+            log_vecs = (theta / sin_theta).unsqueeze(-1) * (unit_vecs - dot.unsqueeze(-1) * u.unsqueeze(0))
+            T = (a_tensor * log_vecs).sum(dim=0)  # (R, D)
+            norm_T = torch.linalg.norm(T, dim=-1)  # (R,)
+
+            active = active & (norm_T >= tol)
+            safe_nT = norm_T.clamp(min=tol).unsqueeze(-1)
+            u_new = torch.cos(norm_T).unsqueeze(-1) * u + torch.sin(norm_T).unsqueeze(-1) * (T / safe_nT)
+            u_new = u_new / torch.linalg.norm(u_new, dim=-1, keepdim=True).clamp(min=tol)
+            u = torch.where(active.unsqueeze(-1), u_new, u)
+
+        s = (torch.tensor(alphas, dtype=ts.dtype, device=ts.device).unsqueeze(-1) * norms).sum(dim=0).unsqueeze(-1)
+        return (s * u).reshape(out_shape).to(tensors[0].dtype)
 
     # Calculate norms and unit vectors
     norms = []

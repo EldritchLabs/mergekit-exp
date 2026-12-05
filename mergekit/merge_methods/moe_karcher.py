@@ -1,6 +1,5 @@
 # Copyright (C) 2026 Arcee AI
 # SPDX-License-Identifier: LGPL-3.0-only
-# mergekit/merge_methods/moe_karcher.py by Naphula
 
 """
 MoE-aware Karcher merge method.
@@ -64,6 +63,7 @@ class MoEKarcherTask(Task[torch.Tensor]):
     weight_info: WeightInfo
     max_iter: int
     tol: float
+    filter_wise: bool
     router_strategy: str  # "average", "karcher", "first", "random_init"
     blend_experts: bool  # If True, blend corresponding experts; if False, interleave
 
@@ -120,7 +120,7 @@ class MoEKarcherTask(Task[torch.Tensor]):
         if expert_idx is not None and self.blend_experts:
             alphas = [1.0 / len(model_tensors)] * len(model_tensors)
             res_tensor = karcher_merge_tensors(
-                model_tensors, alphas, max_iter=self.max_iter, tol=self.tol
+                model_tensors, alphas, max_iter=self.max_iter, tol=self.tol, filter_wise=self.filter_wise
             )
 
         # Handle router weights
@@ -134,14 +134,14 @@ class MoEKarcherTask(Task[torch.Tensor]):
             else: # karcher
                 alphas = [1.0 / len(model_tensors)] * len(model_tensors)
                 res_tensor = karcher_merge_tensors(
-                    model_tensors, alphas, max_iter=self.max_iter, tol=self.tol
+                    model_tensors, alphas, max_iter=self.max_iter, tol=self.tol, filter_wise=self.filter_wise
                 )
         
         # Handle everything else
         else:
             alphas = [1.0 / len(model_tensors)] * len(model_tensors)
             res_tensor = karcher_merge_tensors(
-                model_tensors, alphas, max_iter=self.max_iter, tol=self.tol
+                model_tensors, alphas, max_iter=self.max_iter, tol=self.tol, filter_wise=self.filter_wise
             )
 
         # --- Trigger Audit HUD ---
@@ -225,6 +225,7 @@ class MoEKarcherMerge(MergeMethod):
 
     def parameters(self) -> List[ConfigParameterDef]:
         return [
+            ConfigParameterDef(name="filter_wise", required=False, default_value=False),
             ConfigParameterDef(name="max_iter", required=False, default_value=10),
             ConfigParameterDef(name="tol", required=False, default_value=1e-5),
             ConfigParameterDef(
@@ -254,6 +255,7 @@ class MoEKarcherMerge(MergeMethod):
             weight_info=output_weight,
             max_iter=parameters["max_iter"],
             tol=parameters["tol"],
+            filter_wise=parameters.get("filter_wise", False),
             router_strategy=parameters["router_strategy"],
             blend_experts=parameters["blend_experts"],
         )
