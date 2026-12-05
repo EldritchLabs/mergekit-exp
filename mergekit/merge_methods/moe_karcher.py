@@ -1,5 +1,5 @@
-# Copyright (C) 2026 Arcee AI
-# SPDX-License-Identifier: LGPL-3.0-only
+# Copyright (C) 2025 Arcee AI
+# SPDX-License-Identifier: BUSL-1.1
 
 """
 MoE-aware Karcher merge method.
@@ -146,57 +146,10 @@ class MoEKarcherTask(Task[torch.Tensor]):
 
         # --- Trigger Audit HUD ---
         # Only audit every few layers or specific types to avoid console spam
-        if "mlp" in weight_name or "self_attn.q_proj" in weight_name:
+        if "mlp" in weight_name or "attn" or "lm_head" in weight_name:
             log_moe_karcher_audit(weight_name, donor_names, res_tensor, model_tensors)
 
         return res_tensor
-        
-        # Ensure compatible shapes
-        for i in range(1, len(model_tensors)):
-            rectify_embed_sizes(self.weight_info, [model_tensors[0], model_tensors[i]])
-
-        weight_name = self.weight_info.name
-        expert_idx = self._is_expert_weight(weight_name)
-        is_router = self._is_router_weight(weight_name)
-
-        # Handle expert weights
-        if expert_idx is not None and self.blend_experts:
-            # Blend corresponding experts across MoE models using Karcher mean
-            # This assumes expert[i] in MoE1 corresponds to expert[i] in MoE2
-            alphas = [1.0 / len(model_tensors)] * len(model_tensors)
-            return karcher_merge_tensors(
-                model_tensors, alphas, max_iter=self.max_iter, tol=self.tol
-            )
-
-        # Handle router weights
-        if is_router:
-            if self.router_strategy == "karcher":
-                alphas = [1.0 / len(model_tensors)] * len(model_tensors)
-                return karcher_merge_tensors(
-                    model_tensors, alphas, max_iter=self.max_iter, tol=self.tol
-                )
-            elif self.router_strategy == "average":
-                # Simple arithmetic mean
-                return torch.stack(model_tensors).mean(dim=0)
-            elif self.router_strategy == "first":
-                # Use router from first model
-                return model_tensors[0]
-            elif self.router_strategy == "random_init":
-                # Random initialization (scaled normal)
-                return torch.randn_like(model_tensors[0]) * 0.02
-            else:
-                # Default to Karcher
-                alphas = [1.0 / len(model_tensors)] * len(model_tensors)
-                return karcher_merge_tensors(
-                    model_tensors, alphas, max_iter=self.max_iter, tol=self.tol
-                )
-
-        # Handle non-expert, non-router weights (attention, norms, embeddings)
-        # Use standard Karcher mean
-        alphas = [1.0 / len(model_tensors)] * len(model_tensors)
-        return karcher_merge_tensors(
-            model_tensors, alphas, max_iter=self.max_iter, tol=self.tol
-        )
 
     def group_label(self) -> Optional[str]:
         return self.gather_tensors.group_label()
@@ -255,7 +208,7 @@ class MoEKarcherMerge(MergeMethod):
             weight_info=output_weight,
             max_iter=parameters["max_iter"],
             tol=parameters["tol"],
-            filter_wise=parameters.get("filter_wise", False),
+            filter_wise=parameters["filter_wise"] if "filter_wise" in parameters else False,
             router_strategy=parameters["router_strategy"],
             blend_experts=parameters["blend_experts"],
         )
